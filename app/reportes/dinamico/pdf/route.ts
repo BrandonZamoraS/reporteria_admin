@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getCurrentUserProfile } from "@/lib/auth/profile";
 import { logAuditAction } from "@/lib/audit/log";
-import { buildDynamicReportPdf, type DynamicReportSectionInput } from "@/lib/reports/dynamic-report-pdf";
+import {
+  buildDynamicReportPdf,
+  type DynamicReportProductInput,
+  type DynamicReportSectionInput,
+} from "@/lib/reports/dynamic-report-pdf";
 import { MAX_DYNAMIC_REPORT_PHOTOS } from "@/lib/reports/dynamic-report-types";
 import {
   createDynamicReportFilename,
@@ -61,19 +65,18 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "FormData invalido" }, { status: 400 });
   }
 
-  const companyId = safeParsePositiveInt(formData.get("companyId"));
   const companyName = safeGetString(formData.get("companyName"), "Sin empresa");
   const reportName = resolveDynamicReportName(safeGetString(formData.get("reportName"), ""));
   const description = safeGetString(formData.get("description"), "");
   const sectionCount = safeParsePositiveInt(formData.get("sectionCount")) ?? 0;
 
-  if (!companyId) {
+  if (!companyName.trim()) {
     return NextResponse.json({ error: "Empresa requerida" }, { status: 400 });
   }
 
   if (sectionCount === 0) {
     return NextResponse.json(
-      { error: "Se requiere al menos un establecimiento" },
+      { error: "Se requiere al menos una tienda" },
       { status: 400 }
     );
   }
@@ -84,42 +87,58 @@ export async function POST(request: NextRequest) {
   for (let i = 0; i < sectionCount; i++) {
     const establishmentId = safeParsePositiveInt(formData.get(`section.${i}.establishmentId`));
     const establishmentName = safeGetString(
-      formData.get(`section.${i}.establishmentName`),
-      `Establecimiento sin nombre`
-    );
-    const sectionDesc = safeGetString(formData.get(`section.${i}.description`), "");
+      formData.get(`section.${i}.establishmentName`)
+    ).trim();
+    const productCount = safeParsePositiveInt(formData.get(`section.${i}.productCount`));
 
-    if (!establishmentId) {
-      continue;
+    if (!establishmentName) {
+      return NextResponse.json(
+        { error: `Nombre requerido para la tienda ${i + 1}` },
+        { status: 400 }
+      );
     }
 
-    // Collect photo files for this section
-    const photoBuffers: Buffer[] = [];
-    for (let j = 0; j < MAX_DYNAMIC_REPORT_PHOTOS; j++) {
-      const photo = formData.get(`section.${i}.photo.${j}`);
-      if (photo && photo instanceof File && photo.size > 0) {
-        // Validate that file is an image
-        if (!photo.type.startsWith("image/")) {
-          continue;
-        }
-        const arrayBuffer = await photo.arrayBuffer();
-        photoBuffers.push(Buffer.from(arrayBuffer));
+    if (!productCount) {
+      return NextResponse.json(
+        { error: `Se requiere al menos un producto en la tienda ${i + 1}` },
+        { status: 400 }
+      );
+    }
+
+    const products: DynamicReportProductInput[] = [];
+    for (let j = 0; j < productCount; j++) {
+      const productPrefix = `section.${i}.product.${j}`;
+      const productName = safeGetString(formData.get(`${productPrefix}.productName`)).trim();
+      const productDescription = safeGetString(formData.get(`${productPrefix}.description`));
+
+      if (!productName) {
+        return NextResponse.json(
+          { error: `Nombre requerido para el producto ${j + 1} de la tienda ${i + 1}` },
+          { status: 400 }
+        );
       }
+
+      // Keep each product's photos separate within its store.
+      const photoBuffers: Buffer[] = [];
+      for (let k = 0; k < MAX_DYNAMIC_REPORT_PHOTOS; k++) {
+        const photo = formData.get(`${productPrefix}.photo.${k}`);
+        if (photo && photo instanceof File && photo.size > 0) {
+          if (!photo.type.startsWith("image/")) {
+            continue;
+          }
+          const arrayBuffer = await photo.arrayBuffer();
+          photoBuffers.push(Buffer.from(arrayBuffer));
+        }
+      }
+
+      products.push({ productName, description: productDescription, photoBuffers });
     }
 
     sections.push({
       establishmentId,
       establishmentName,
-      description: sectionDesc,
-      photoBuffers,
+      products,
     });
-  }
-
-  if (sections.length === 0) {
-    return NextResponse.json(
-      { error: "Se requiere al menos un establecimiento" },
-      { status: 400 }
-    );
   }
 
   /* ── Generate PDF ────────────────────────────────────── */

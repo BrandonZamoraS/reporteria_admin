@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
   // Fetch active products for the selected company
   const { data: productRows, error: productError } = await supabase
     .from("product")
-    .select("product_id")
+    .select("product_id, name")
     .eq("company_id", companyId)
     .eq("is_active", true);
 
@@ -45,8 +45,12 @@ export async function GET(request: NextRequest) {
     .map((row) => row.product_id)
     .filter((v): v is number => typeof v === "number");
 
+  const products = (productRows ?? [])
+    .map((row) => row.name)
+    .filter((name): name is string => typeof name === "string" && name.length > 0);
+
   if (productIds.length === 0) {
-    return Response.json({ establishments: [] });
+    return Response.json({ establishments: [], products });
   }
 
   // Fetch establishment IDs linked to those products
@@ -94,5 +98,5 @@ export async function GET(request: NextRequest) {
     name: row.name ?? `Establecimiento ${row.establishment_id}`,
   }));
 
-  return Response.json({ establishments });
+  return Response.json({ establishments, products });
 }

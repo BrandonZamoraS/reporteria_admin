@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { SearchableCombobox } from "@/app/_components/searchable-combobox";
 import { MAX_DYNAMIC_REPORT_PHOTOS } from "@/lib/reports/dynamic-report-types";
 import {
   createDynamicReportFilename,
@@ -19,11 +20,18 @@ type EstablishmentOption = {
   label: string;
 };
 
-type StoreSection = {
-  establishmentId: number | null;
-  establishmentName: string;
+type ReportProduct = {
+  id: string;
+  productName: string;
   description: string;
   photos: Blob[];
+};
+
+type StoreSection = {
+  id: string;
+  establishmentId: number | null;
+  establishmentName: string;
+  products: ReportProduct[];
 };
 
 type DynamicReportFormProps = {
@@ -86,7 +94,6 @@ function compressPhoto(file: File): Promise<Blob> {
 
 /* ── Component ────────────────────────────────────────────── */
 export function DynamicReportForm({ companies }: DynamicReportFormProps) {
-  const [companyId, setCompanyId] = useState<number | null>(null);
   const [companyName, setCompanyName] = useState("");
   const [reportName, setReportName] = useState("");
   const [reportDescription, setReportDescription] = useState("");
@@ -95,11 +102,14 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
 
   // Establishment options (filtered by company)
   const [establishments, setEstablishments] = useState<EstablishmentOption[]>([]);
+  const [productSuggestions, setProductSuggestions] = useState<string[]>([]);
   const [establishmentsLoading, setEstablishmentsLoading] = useState(false);
 
   // Active add-store form state
   const [showAddStore, setShowAddStore] = useState(false);
-  const [newEstablishmentId, setNewEstablishmentId] = useState<number | null>(null);
+  const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [newEstablishmentName, setNewEstablishmentName] = useState("");
+  const [newProductName, setNewProductName] = useState("");
   const [newDescription, setNewDescription] = useState("");
   const [newPhotos, setNewPhotos] = useState<Blob[]>([]);
   const [compressing, setCompressing] = useState(false);
@@ -120,15 +130,21 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
   /* ── Company selection ────────────────────────────────── */
   const handleCompanyChange = useCallback(
     async (value: string) => {
-      const id = value ? Number(value) : null;
-      setCompanyId(id);
-      const selected = companies.find((c) => c.id === id);
-      setCompanyName(selected?.label ?? "");
+      const selected = companies.find((c) => c.label.toLowerCase() === value.trim().toLowerCase());
+      const id = selected?.id ?? null;
+      setCompanyName(value);
       setSections([]);
+      setActiveStoreId(null);
+      setShowAddStore(false);
+      setNewEstablishmentName("");
+      setNewProductName("");
+      setNewDescription("");
+      setNewPhotos([]);
       setEstablishments([]);
+      setProductSuggestions([]);
+      const requestId = ++fetchRequestIdRef.current;
 
       if (id) {
-        const requestId = ++fetchRequestIdRef.current;
         setEstablishmentsLoading(true);
         try {
           const response = await fetch(
@@ -139,6 +155,7 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
 
           if (response.ok) {
             const data = await response.json();
+            if (requestId !== fetchRequestIdRef.current) return;
             const raw = data.establishments as Array<{ id: number; name?: string; label?: string }>;
             setEstablishments(
               raw.map((e) => ({
@@ -146,6 +163,7 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
                 label: e.label ?? e.name ?? `Establecimiento ${e.id}`,
               }))
             );
+            setProductSuggestions((data.products as string[] | undefined) ?? []);
           } else {
             toast.error("No se pudieron cargar los establecimientos.");
           }
@@ -157,6 +175,8 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
             setEstablishmentsLoading(false);
           }
         }
+      } else {
+        setEstablishmentsLoading(false);
       }
     },
     [companies]
@@ -177,7 +197,7 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
 
       const remaining = MAX_DYNAMIC_REPORT_PHOTOS - newPhotos.length;
       if (remaining <= 0) {
-        toast.error(`Maximo ${MAX_DYNAMIC_REPORT_PHOTOS} fotos por tienda.`);
+        toast.error(`Maximo ${MAX_DYNAMIC_REPORT_PHOTOS} fotos por producto.`);
         return;
       }
 
@@ -205,51 +225,87 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
 
   /* ── Add store ─────────────────────────────────────────── */
   const handleAddStore = useCallback(() => {
-    if (!newEstablishmentId) {
-      toast.error("Selecciona un establecimiento.");
+    const establishmentName = newEstablishmentName.trim();
+    if (!establishmentName) {
+      toast.error("Escribe o selecciona un establecimiento.");
       return;
     }
+    const knownEstablishment = establishments.find(
+      (establishment) => establishment.label.toLowerCase() === establishmentName.toLowerCase()
+    );
+    const existingStore = sections.find(
+      (store) => store.establishmentName.toLowerCase() === establishmentName.toLowerCase()
+    );
+    const storeId = existingStore?.id ?? crypto.randomUUID();
+    if (!existingStore) {
+      setSections((prev) => [
+        ...prev,
+        {
+          id: storeId,
+          establishmentId: knownEstablishment?.id ?? null,
+          establishmentName,
+          products: [],
+        },
+      ]);
+    }
+    setNewEstablishmentName("");
+    setShowAddStore(false);
+    setActiveStoreId(storeId);
+  }, [newEstablishmentName, establishments, sections]);
 
-    const name =
-      establishments.find((e) => e.id === newEstablishmentId)?.label ?? "Sin nombre";
-
-    setSections((prev) => [
-      ...prev,
-      {
-        establishmentId: newEstablishmentId,
-        establishmentName: name,
-        description: newDescription,
-        photos: newPhotos,
-      },
-    ]);
-
-    // Reset form
-    setNewEstablishmentId(null);
+  const resetProductDraft = useCallback(() => {
+    setNewProductName("");
     setNewDescription("");
     setNewPhotos([]);
-    setShowAddStore(false);
-  }, [newEstablishmentId, newDescription, newPhotos, establishments]);
-
-  const removeSection = useCallback((index: number) => {
-    setSections((prev) => prev.filter((_, i) => i !== index));
+    setActiveStoreId(null);
   }, []);
+
+  const handleAddProduct = useCallback(() => {
+    if (compressing || !activeStoreId) return;
+    if (!newProductName.trim()) {
+      toast.error("Escribe o selecciona un producto.");
+      return;
+    }
+    const product: ReportProduct = {
+      id: crypto.randomUUID(),
+      productName: newProductName.trim(),
+      description: newDescription.trim(),
+      photos: newPhotos,
+    };
+    setSections((prev) => prev.map((store) => store.id === activeStoreId
+      ? { ...store, products: [...store.products, product] }
+      : store));
+    resetProductDraft();
+  }, [compressing, activeStoreId, newProductName, newDescription, newPhotos, resetProductDraft]);
+
+  const removeSection = useCallback((storeId: string) => {
+    setSections((prev) => prev.filter((store) => store.id !== storeId));
+    if (activeStoreId === storeId) resetProductDraft();
+  }, [activeStoreId, resetProductDraft]);
 
   /* ── Download PDF ──────────────────────────────────────── */
   const handleDownload = useCallback(async () => {
     if (sections.length === 0) {
-      toast.error("Agrega al menos un establecimiento.");
+      toast.error("Agrega al menos una tienda.");
+      return;
+    }
+    if (sections.some((store) => store.products.length === 0)) {
+      toast.error("Agrega al menos un producto en cada tienda o elimina las tiendas vacías.");
+      return;
+    }
+    if (activeStoreId) {
+      toast.error("Guarda el producto que estás agregando o cancela antes de descargar.");
       return;
     }
 
-    if (!companyId) {
-      toast.error("Selecciona una empresa.");
+    if (!companyName.trim()) {
+      toast.error("Escribe o selecciona una empresa.");
       return;
     }
 
     setLoading(true);
     try {
       const formData = new FormData();
-      formData.append("companyId", String(companyId));
       formData.append("companyName", companyName);
       formData.append("reportName", resolveDynamicReportName(reportName));
       formData.append("description", reportDescription);
@@ -258,9 +314,14 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
       sections.forEach((section, i) => {
         formData.append(`section.${i}.establishmentId`, String(section.establishmentId));
         formData.append(`section.${i}.establishmentName`, section.establishmentName);
-        formData.append(`section.${i}.description`, section.description);
-        section.photos.forEach((photo, j) => {
-          formData.append(`section.${i}.photo.${j}`, photo, `photo_${i}_${j}.jpg`);
+        formData.append(`section.${i}.productCount`, String(section.products.length));
+        section.products.forEach((product, j) => {
+          const prefix = `section.${i}.product.${j}`;
+          formData.append(`${prefix}.productName`, product.productName);
+          formData.append(`${prefix}.description`, product.description);
+          product.photos.forEach((photo, k) => {
+            formData.append(`${prefix}.photo.${k}`, photo, `photo_${i}_${j}_${k}.jpg`);
+          });
         });
       });
 
@@ -292,7 +353,7 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
     } finally {
       setLoading(false);
     }
-  }, [companyId, companyName, reportDescription, reportName, sections]);
+  }, [companyName, reportDescription, reportName, sections, activeStoreId]);
 
   /* ── Render ────────────────────────────────────────────── */
   return (
@@ -307,18 +368,19 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
         <label className="mb-1.5 block text-[13px] font-semibold text-[var(--muted)]">
           Empresa
         </label>
-        <select
-          value={companyId ? String(companyId) : ""}
-          onChange={(e) => handleCompanyChange(e.target.value)}
-          className="h-10 w-full max-w-md rounded-[8px] border border-[var(--border)] bg-white px-3 text-[13px] outline-none focus:border-foreground"
-        >
-          <option value="">Selecciona una empresa</option>
-          {companies.map((c) => (
-            <option key={c.id} value={String(c.id)}>
-              {c.label}
-            </option>
-          ))}
-        </select>
+        <SearchableCombobox
+          items={companies}
+          getItemId={(company) => company.id}
+          getItemLabel={(company) => company.label}
+          inputValue={companyName}
+          disabled={compressing || loading}
+          onInputValueChange={handleCompanyChange}
+          onSelect={() => {}}
+          clearOnSelect={false}
+          placeholder="Escribe o busca una empresa"
+          className="w-full max-w-md"
+          fieldClassName="border-[var(--border)] focus-within:border-foreground"
+        />
       </section>
 
       {/* Report description */}
@@ -345,161 +407,150 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
         />
       </section>
 
-      {/* Store sections list */}
-      {sections.length > 0 && (
-        <section className="rounded-[12px] border border-[var(--border)] bg-white p-4">
-          <h2 className="mb-3 text-[14px] font-semibold text-foreground">
-            Establecimientos ({sections.length})
-          </h2>
-          <div className="flex flex-col gap-2">
-            {sections.map((section, i) => (
-              <div
-                key={i}
-                className="flex items-start justify-between gap-3 rounded-[8px] border border-[var(--border)] bg-[#F4F7F4] p-3"
-              >
+      {/* Each store owns its products and their independent photos. */}
+      {sections.length > 0 && <h2 className="text-[14px] font-semibold">Tiendas ({sections.length})</h2>}
+      {sections.map((store) => (
+        <section key={store.id} className="rounded-[12px] border border-[var(--border)] bg-white p-4">
+          <div className="mb-3 flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-[15px] font-semibold text-foreground">{store.establishmentName}</h3>
+              <p className="text-[12px] text-[var(--muted)]">{store.products.length} producto(s)</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => removeSection(store.id)}
+              disabled={compressing || loading}
+              className="text-[12px] text-red-600 disabled:opacity-50"
+            >Eliminar tienda</button>
+          </div>
+          <div className="flex flex-col gap-2 border-l-2 border-[#DDE2DD] pl-3">
+            {store.products.map((product) => (
+              <div key={product.id} className="flex items-start justify-between gap-3 rounded-[8px] bg-[#F4F7F4] p-3">
                 <div className="min-w-0 flex-1">
-                  <p className="text-[13px] font-semibold text-foreground">
-                    {section.establishmentName}
-                  </p>
-                  {section.description && (
-                    <p className="mt-0.5 text-[12px] text-[var(--muted)] line-clamp-2">
-                      {section.description}
-                    </p>
-                  )}
-                  <p className="mt-1 text-[11px] text-[var(--muted)]">
-                    {section.photos.length} foto{section.photos.length !== 1 ? "s" : ""}
-                  </p>
+                  <h4 className="text-[13px] font-semibold">{product.productName}</h4>
+                  {product.description && <p className="mt-1 whitespace-pre-wrap text-[12px] text-[var(--muted)]">{product.description}</p>}
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">{product.photos.length} foto(s) de este producto</p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => removeSection(i)}
-                  className="shrink-0 rounded-[6px] p-1 text-[12px] text-red-600 hover:bg-red-50"
-                  title="Eliminar establecimiento"
-                >
-                  Eliminar
-                </button>
+                  disabled={loading}
+                  onClick={() => setSections((prev) => prev.map((section) => section.id === store.id
+                    ? { ...section, products: section.products.filter((item) => item.id !== product.id) }
+                    : section))}
+                  className="text-[12px] text-red-600 disabled:opacity-50"
+                >Eliminar producto</button>
               </div>
             ))}
+            {store.products.length === 0 && <p className="text-[12px] text-[var(--muted)]">Agrega los productos de esta tienda. Cada uno tendrá sus propias fotos.</p>}
+            {activeStoreId === store.id ? (
+              <div className="mt-2 flex flex-col gap-3 rounded-[8px] border border-[var(--border)] p-3">
+                <h4 className="text-[13px] font-semibold">Agregar producto a {store.establishmentName}</h4>
+                <label className="block">
+                  <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">Producto</span>
+                  <SearchableCombobox
+                    items={[...new Set(productSuggestions)]}
+                    getItemId={(product) => product}
+                    getItemLabel={(product) => product}
+                    inputValue={newProductName}
+                    onInputValueChange={setNewProductName}
+                    onSelect={() => {}}
+                    clearOnSelect={false}
+                    emptyMessage="Sin coincidencias. Puedes usar el nombre escrito."
+                    placeholder="Escribe o busca un producto"
+                    fieldClassName="focus-within:border-foreground"
+                  />
+                </label>
+                <div>
+                  <label className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">
+                    Fotos de este producto ({newPhotos.length}/{MAX_DYNAMIC_REPORT_PHOTOS})
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handlePhotoSelect}
+                      disabled={compressing || newPhotos.length >= MAX_DYNAMIC_REPORT_PHOTOS}
+                      className="mt-2 block max-w-full text-[12px] file:mr-3 file:rounded-[6px] file:border-0 file:bg-[#DDE2DD] file:px-3 file:py-1.5 disabled:opacity-50"
+                    />
+                  </label>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {photoPreviewUrls.map((url, i) => (
+                      <div key={url} className="relative">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={url} alt={`Foto ${i + 1} de ${newProductName || "este producto"}`} className="h-20 w-20 rounded-[6px] border border-[var(--border)] object-cover" />
+                        <button
+                          type="button"
+                          onClick={() => removeNewPhoto(i)}
+                          disabled={compressing}
+                          aria-label={`Eliminar foto ${i + 1}`}
+                          className="absolute -right-1 -top-1 h-5 w-5 rounded-full bg-red-500 text-[10px] text-white"
+                        >x</button>
+                      </div>
+                    ))}
+                  </div>
+                  {compressing && <p className="mt-1 text-[11px] text-[var(--muted)]">Comprimiendo imágenes...</p>}
+                </div>
+                <label className="block">
+                  <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">Observaciones del producto</span>
+                  <textarea
+                    value={newDescription}
+                    onChange={(e) => setNewDescription(e.target.value)}
+                    rows={2}
+                    placeholder="Opcional: observaciones de este producto..."
+                    className="w-full rounded-[8px] border border-[var(--border)] px-3 py-2 text-[13px] outline-none focus:border-foreground"
+                  />
+                </label>
+                <div className="flex gap-2">
+                  <button type="button" onClick={handleAddProduct} disabled={compressing} className="rounded-[8px] bg-foreground px-4 py-2 text-[13px] font-semibold text-white disabled:opacity-50">Guardar producto</button>
+                  <button type="button" onClick={resetProductDraft} disabled={compressing} className="rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px] disabled:opacity-50">Cancelar producto</button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveStoreId(store.id)}
+                disabled={activeStoreId !== null || showAddStore || loading}
+                className="mt-2 self-start rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px] font-semibold hover:bg-[#F4F7F4] disabled:opacity-50"
+              >+ Agregar producto</button>
+            )}
           </div>
         </section>
-      )}
+      ))}
 
-      {/* Add store section */}
-      {companyId && (
+      {companyName.trim() && (
         <section className="rounded-[12px] border border-[var(--border)] bg-white p-4">
-          {!showAddStore ? (
+          {showAddStore ? (
+            <div className="flex flex-col gap-3">
+              <h3 className="text-[14px] font-semibold">Agregar tienda</h3>
+              <label className="block">
+                <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">Establecimiento</span>
+                <SearchableCombobox
+                  items={establishments}
+                  getItemId={(establishment) => establishment.id}
+                  getItemLabel={(establishment) => establishment.label}
+                  inputValue={newEstablishmentName}
+                  onInputValueChange={setNewEstablishmentName}
+                  onSelect={() => {}}
+                  clearOnSelect={false}
+                  loading={establishmentsLoading}
+                  emptyMessage="Sin coincidencias. Puedes usar el nombre escrito."
+                  placeholder="Escribe o busca un establecimiento"
+                  className="w-full max-w-md"
+                  fieldClassName="focus-within:border-foreground"
+                />
+              </label>
+              <div className="flex gap-2">
+                <button type="button" onClick={handleAddStore} className="rounded-[8px] bg-foreground px-4 py-2 text-[13px] font-semibold text-white">Agregar tienda</button>
+                <button type="button" onClick={() => { setShowAddStore(false); setNewEstablishmentName(""); }} className="rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px]">Cancelar</button>
+              </div>
+            </div>
+          ) : (
             <button
               type="button"
               onClick={() => setShowAddStore(true)}
-              className="rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px] font-semibold text-foreground hover:bg-[#F4F7F4]"
-            >
-              + Agregar tienda
-            </button>
-          ) : (
-            <div className="flex flex-col gap-3">
-              <h3 className="text-[14px] font-semibold text-foreground">Agregar tienda</h3>
-
-              {/* Establishment picker */}
-              <label className="block">
-                <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">
-                  Establecimiento
-                </span>
-                {establishmentsLoading ? (
-                  <p className="text-[12px] text-[var(--muted)]">Cargando...</p>
-                ) : (
-                  <select
-                    value={newEstablishmentId ? String(newEstablishmentId) : ""}
-                    onChange={(e) => {
-                      const id = e.target.value ? Number(e.target.value) : null;
-                      setNewEstablishmentId(id);
-                    }}
-                    className="h-10 w-full max-w-md rounded-[8px] border border-[var(--border)] bg-white px-3 text-[13px] outline-none focus:border-foreground"
-                  >
-                    <option value="">Selecciona un establecimiento</option>
-                    {establishments.map((est) => (
-                      <option key={est.id} value={String(est.id)}>
-                        {est.label}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </label>
-
-              {/* Photos */}
-              <div>
-                <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">
-                  Fotos ({newPhotos.length}/{MAX_DYNAMIC_REPORT_PHOTOS})
-                </span>
-                <div className="mb-2 flex flex-wrap gap-2">
-                  {newPhotos.map((photo, i) => (
-                    <div key={i} className="relative">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={photoPreviewUrls[i]}
-                        alt={`Foto ${i + 1}`}
-                        className="h-20 w-20 rounded-[6px] border border-[var(--border)] object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeNewPhoto(i)}
-                        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-[10px] text-white"
-                      >
-                        x
-                      </button>
-                    </div>
-                  ))}
-                </div>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  onChange={handlePhotoSelect}
-                  disabled={compressing || newPhotos.length >= MAX_DYNAMIC_REPORT_PHOTOS}
-                  className="block text-[12px] text-[var(--muted)] file:mr-3 file:rounded-[6px] file:border-0 file:bg-[#DDE2DD] file:px-3 file:py-1.5 file:text-[12px] file:font-semibold file:text-[#0d3233] disabled:opacity-50"
-                />
-                {compressing && (
-                  <p className="mt-1 text-[11px] text-[var(--muted)]">Comprimiendo imagenes...</p>
-                )}
-              </div>
-
-              {/* Description */}
-              <label className="block">
-                <span className="mb-1.5 block text-[12px] font-semibold text-[var(--muted)]">
-                  Descripcion
-                </span>
-                <textarea
-                  value={newDescription}
-                  onChange={(e) => setNewDescription(e.target.value)}
-                  rows={2}
-                  placeholder="Opcional: observaciones de esta tienda..."
-                  className="w-full resize-none rounded-[8px] border border-[var(--border)] bg-white px-3 py-2 text-[13px] outline-none focus:border-foreground"
-                />
-              </label>
-
-              {/* Actions */}
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={handleAddStore}
-                  className="rounded-[8px] bg-foreground px-4 py-2 text-[13px] font-semibold text-white"
-                >
-                  Agregar
-                </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowAddStore(false);
-                      setNewEstablishmentId(null);
-                      setNewDescription("");
-                      setNewPhotos([]);
-                    }}
-                  className="rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px] font-semibold text-foreground"
-                >
-                  Cancelar
-                </button>
-              </div>
-            </div>
+              disabled={activeStoreId !== null || loading}
+              className="rounded-[8px] border border-[var(--border)] px-4 py-2 text-[13px] font-semibold hover:bg-[#F4F7F4] disabled:opacity-50"
+            >+ Agregar tienda</button>
           )}
         </section>
       )}
@@ -510,7 +561,7 @@ export function DynamicReportForm({ companies }: DynamicReportFormProps) {
           <button
             type="button"
             onClick={handleDownload}
-            disabled={loading}
+            disabled={loading || compressing}
             className="rounded-[8px] bg-foreground px-6 py-3 text-[14px] font-semibold text-white disabled:opacity-50"
           >
             {loading ? "Generando..." : "Descargar PDF"}

@@ -19,8 +19,13 @@ const BRAND = {
 
 /* ── Types ────────────────────────────────────────────────── */
 export type DynamicReportSectionInput = {
-  establishmentId: number;
+  establishmentId: number | null;
   establishmentName: string;
+  products: DynamicReportProductInput[];
+};
+
+export type DynamicReportProductInput = {
+  productName: string;
   description: string;
   /** JPEG photo buffers (already compressed client-side) */
   photoBuffers: Buffer[];
@@ -174,7 +179,10 @@ function drawCover(doc: PDFKit.PDFDocument, options: DynamicReportPdfOptions) {
   const statY = top + 148;
   const statWidth = (usableWidth - 36) / 2;
   const totalPhotos = options.sections.reduce(
-    (sum, section) => sum + section.photoBuffers.length,
+    (sum, section) => sum + section.products.reduce(
+      (count, product) => count + product.photoBuffers.length,
+      0
+    ),
     0
   );
 
@@ -259,10 +267,11 @@ async function processPhotoBuffer(buffer: Buffer): Promise<Buffer | null> {
   }
 }
 
-/* ── Draw a single store page ─────────────────────────────── */
-async function drawStorePage(
+/* ── Draw a single product page in the original report layout ─ */
+async function drawProductPage(
   doc: PDFKit.PDFDocument,
   section: DynamicReportSectionInput,
+  product: DynamicReportProductInput,
   pageIndex: number,
   totalPages: number,
   title: string
@@ -281,7 +290,7 @@ async function drawStorePage(
     color: BRAND.headerText,
     width: usableWidth - 140,
   });
-  drawText(doc, section.establishmentName, left + 16, top + 30, {
+  drawText(doc, `${section.establishmentName} - ${product.productName}`, left + 16, top + 30, {
     font: "Helvetica-Bold",
     size: 10,
     color: BRAND.accent,
@@ -300,7 +309,7 @@ async function drawStorePage(
 
   // Description
   let cursorY = contentTop;
-  if (section.description.trim()) {
+  if (product.description.trim()) {
     const descHeightMax = Math.min(132, Math.max(56, remainingHeight * 0.3));
     const descHeight = drawAdaptiveTextCard(doc, {
       x: left,
@@ -311,7 +320,7 @@ async function drawStorePage(
       padding: 12,
       backgroundColor: "#E8EFEA",
       textColor: BRAND.text,
-      text: section.description.trim(),
+      text: product.description.trim(),
       font: "Helvetica",
       baseFontSize: 9,
       minFontSize: 8,
@@ -320,7 +329,7 @@ async function drawStorePage(
   }
 
   // Photo grid
-  const photoCount = Math.min(section.photoBuffers.length, MAX_DYNAMIC_REPORT_PHOTOS);
+  const photoCount = Math.min(product.photoBuffers.length, MAX_DYNAMIC_REPORT_PHOTOS);
   if (photoCount === 0) {
     drawText(doc, "Sin fotos para este establecimiento.", left + 24, cursorY + 40, {
       font: "Helvetica-Bold",
@@ -341,7 +350,7 @@ async function drawStorePage(
 
   // Process all photo buffers
   const processedBuffers = await Promise.all(
-    section.photoBuffers.slice(0, MAX_DYNAMIC_REPORT_PHOTOS).map(processPhotoBuffer)
+    product.photoBuffers.slice(0, MAX_DYNAMIC_REPORT_PHOTOS).map(processPhotoBuffer)
   );
 
   // Draw each photo in its grid cell
@@ -419,11 +428,16 @@ export async function buildDynamicReportPdf(
   // Cover page
   drawCover(doc, options);
 
-  // Store pages
-  const storePages = options.sections;
-  for (let i = 0; i < storePages.length; i++) {
-    doc.addPage();
-    await drawStorePage(doc, storePages[i], i + 1, storePages.length, reportName);
+  // Keep every store's product pages consecutive.
+  const totalPages = options.sections.reduce((sum, section) => sum + section.products.length, 0);
+  let pageIndex = 0;
+  for (let i = 0; i < options.sections.length; i++) {
+    const section = options.sections[i];
+    for (let j = 0; j < section.products.length; j++) {
+      pageIndex += 1;
+      doc.addPage();
+      await drawProductPage(doc, section, section.products[j], pageIndex, totalPages, reportName);
+    }
   }
 
   // Footer
