@@ -107,6 +107,37 @@ async function companyExists(
   return !error && Boolean(data);
 }
 
+function getAuthCreateErrorMessage(errorCode: string) {
+  if (errorCode === "email_exists" || errorCode === "user_already_exists") {
+    return "El correo ya esta registrado en autenticacion. (USR-CRE-01)";
+  }
+
+  if (errorCode === "weak_password") {
+    return "La contrasena es demasiado debil. Usa una mas larga y variada. (USR-CRE-01)";
+  }
+
+  if (errorCode === "validation_failed" || errorCode === "email_address_invalid") {
+    return "El correo o la contrasena no tienen un formato valido. (USR-CRE-01)";
+  }
+
+  return "No se pudo crear el usuario de autenticacion. (USR-CRE-01)";
+}
+
+async function deleteAuthUser(authUserId: string) {
+  const { url } = getSupabaseEnv();
+  const adminClient = createClient(url, getSupabaseServiceRoleKey());
+  const { error } = await adminClient.auth.admin.deleteUser(authUserId);
+
+  if (error) {
+    console.error("No se pudo eliminar el usuario de autenticacion", {
+      authUserId,
+      status: error.status,
+      code: error.code,
+      message: error.message,
+    });
+  }
+}
+
 async function createAuthUserWithAdminAPI(
   email: string,
   password: string
@@ -131,9 +162,20 @@ async function createAuthUserWithAdminAPI(
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
+    const details = (payload ?? {}) as {
+      error_code?: string;
+      msg?: string;
+      message?: string;
+    };
+    console.error("Error al crear el usuario de autenticacion (USR-CRE-01)", {
+      status: response.status,
+      code: details.error_code,
+      message: details.msg ?? details.message,
+    });
+
     return {
       authUserId: null,
-      error: "No se pudo crear el usuario de autenticacion. (USR-CRE-01)",
+      error: getAuthCreateErrorMessage(details.error_code ?? ""),
     };
   }
 
@@ -192,15 +234,6 @@ export async function createUserAction(
     return { error: "No tienes permisos para crear usuarios." };
   }
 
-  const { authUserId, error: authError } = await createAuthUserWithAdminAPI(
-    email,
-    password
-  );
-
-  if (authError || !authUserId) {
-    return { error: authError ?? "No se pudo crear el usuario." };
-  }
-
   const { supabase } = actor;
   const companyId = role === "visitante" ? companyIdInput : null;
   if (companyId) {
@@ -208,6 +241,15 @@ export async function createUserAction(
     if (!exists) {
       return { error: "La empresa seleccionada no existe o no esta disponible." };
     }
+  }
+
+  const { authUserId, error: authError } = await createAuthUserWithAdminAPI(
+    email,
+    password
+  );
+
+  if (authError || !authUserId) {
+    return { error: authError ?? "No se pudo crear el usuario." };
   }
 
   const { error } = await supabase.from("user_profile").insert({
@@ -220,6 +262,13 @@ export async function createUserAction(
   });
 
   if (error) {
+    console.error("Error al crear el perfil del usuario (USR-CRE-03)", {
+      code: error.code,
+      message: error.message,
+    });
+    // Sin esto queda una cuenta huerfana y el reintento falla con USR-CRE-01.
+    await deleteAuthUser(authUserId);
+
     return {
       error:
         "No se pudo crear el perfil del usuario. Verifica correo y que el usuario no exista. (USR-CRE-03)",
@@ -422,9 +471,7 @@ export async function deleteUserAction(
   }
 
   if (targetUser.auth_user_id) {
-    const { url } = getSupabaseEnv();
-    const adminClient = createClient(url, getSupabaseServiceRoleKey());
-    await adminClient.auth.admin.deleteUser(targetUser.auth_user_id);
+    await deleteAuthUser(targetUser.auth_user_id);
   }
 
   revalidatePath("/usuarios");
