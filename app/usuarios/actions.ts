@@ -138,6 +138,51 @@ async function deleteAuthUser(authUserId: string) {
   }
 }
 
+// Devuelve el correo anterior solo si la cuenta de acceso se modifico.
+async function syncAuthUserEmail(
+  authUserId: string,
+  email: string
+): Promise<{ previousEmail: string | null; error: string | null }> {
+  const { url } = getSupabaseEnv();
+  const adminClient = createClient(url, getSupabaseServiceRoleKey());
+
+  const { data, error: readError } = await adminClient.auth.admin.getUserById(authUserId);
+  let failure = readError;
+
+  if (!failure) {
+    const currentEmail = data.user?.email ?? null;
+    if (currentEmail?.toLowerCase() === email) {
+      return { previousEmail: null, error: null };
+    }
+
+    const { error: updateError } = await adminClient.auth.admin.updateUserById(authUserId, {
+      email,
+      email_confirm: true,
+    });
+
+    if (!updateError) {
+      return { previousEmail: currentEmail, error: null };
+    }
+
+    failure = updateError;
+  }
+
+  console.error("Error al actualizar el correo de autenticacion (USR-UPD-02)", {
+    authUserId,
+    status: failure.status,
+    code: failure.code,
+    message: failure.message,
+  });
+
+  return {
+    previousEmail: null,
+    error:
+      failure.code === "email_exists"
+        ? "El correo ya esta registrado en autenticacion. (USR-UPD-02)"
+        : "No se pudo actualizar el correo de acceso. (USR-UPD-02)",
+  };
+}
+
 async function createAuthUserWithAdminAPI(
   email: string,
   password: string
@@ -307,7 +352,7 @@ export async function updateUserAction(
 
   const { data: targetUser, error: targetUserError } = await supabase
     .from("user_profile")
-    .select("auth_user_id, role")
+    .select("auth_user_id, role, email")
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -317,6 +362,11 @@ export async function updateUserAction(
 
   if (targetUser.auth_user_id && targetUser.auth_user_id === authUser.id) {
     return { error: "Este es tu usuario. Gestiona tus datos desde Mi perfil." };
+  }
+
+  const emailChanged = email !== String(targetUser.email ?? "").toLowerCase();
+  if (actor.profile.role !== "admin" && emailChanged) {
+    return { error: "Solo un administrador puede cambiar el correo de un usuario." };
   }
 
   const requestedRole = parseRole(formData.get("role"));
@@ -357,12 +407,24 @@ export async function updateUserAction(
     updatePayload.is_active = isActive;
   }
 
+  let previousAuthEmail: string | null = null;
+  if (actor.profile.role === "admin" && targetUser.auth_user_id) {
+    const sync = await syncAuthUserEmail(targetUser.auth_user_id, email);
+    if (sync.error) return { error: sync.error };
+    previousAuthEmail = sync.previousEmail;
+  }
+
   const { error } = await supabase
     .from("user_profile")
     .update(updatePayload)
     .eq("user_id", userId);
 
   if (error) {
+    // Revertir para que la cuenta y el perfil no queden con correos distintos.
+    if (previousAuthEmail && targetUser.auth_user_id) {
+      await syncAuthUserEmail(targetUser.auth_user_id, previousAuthEmail.toLowerCase());
+    }
+
     return { error: "No se pudo actualizar el usuario. Verifica los datos ingresados. (USR-UPD-01)" };
   }
 
