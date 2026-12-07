@@ -107,6 +107,82 @@ async function companyExists(
   return !error && Boolean(data);
 }
 
+function getAuthCreateErrorMessage(errorCode: string) {
+  if (errorCode === "email_exists" || errorCode === "user_already_exists") {
+    return "El correo ya esta registrado en autenticacion. (USR-CRE-01)";
+  }
+
+  if (errorCode === "weak_password") {
+    return "La contrasena es demasiado debil. Usa una mas larga y variada. (USR-CRE-01)";
+  }
+
+  if (errorCode === "validation_failed" || errorCode === "email_address_invalid") {
+    return "El correo o la contrasena no tienen un formato valido. (USR-CRE-01)";
+  }
+
+  return "No se pudo crear el usuario de autenticacion. (USR-CRE-01)";
+}
+
+async function deleteAuthUser(authUserId: string) {
+  const { url } = getSupabaseEnv();
+  const adminClient = createClient(url, getSupabaseServiceRoleKey());
+  const { error } = await adminClient.auth.admin.deleteUser(authUserId);
+
+  if (error) {
+    console.error("No se pudo eliminar el usuario de autenticacion", {
+      authUserId,
+      status: error.status,
+      code: error.code,
+      message: error.message,
+    });
+  }
+}
+
+// Devuelve el correo anterior solo si la cuenta de acceso se modifico.
+async function syncAuthUserEmail(
+  authUserId: string,
+  email: string
+): Promise<{ previousEmail: string | null; error: string | null }> {
+  const { url } = getSupabaseEnv();
+  const adminClient = createClient(url, getSupabaseServiceRoleKey());
+
+  const { data, error: readError } = await adminClient.auth.admin.getUserById(authUserId);
+  let failure = readError;
+
+  if (!failure) {
+    const currentEmail = data.user?.email ?? null;
+    if (currentEmail?.toLowerCase() === email) {
+      return { previousEmail: null, error: null };
+    }
+
+    const { error: updateError } = await adminClient.auth.admin.updateUserById(authUserId, {
+      email,
+      email_confirm: true,
+    });
+
+    if (!updateError) {
+      return { previousEmail: currentEmail, error: null };
+    }
+
+    failure = updateError;
+  }
+
+  console.error("Error al actualizar el correo de autenticacion (USR-UPD-02)", {
+    authUserId,
+    status: failure.status,
+    code: failure.code,
+    message: failure.message,
+  });
+
+  return {
+    previousEmail: null,
+    error:
+      failure.code === "email_exists"
+        ? "El correo ya esta registrado en autenticacion. (USR-UPD-02)"
+        : "No se pudo actualizar el correo de acceso. (USR-UPD-02)",
+  };
+}
+
 async function createAuthUserWithAdminAPI(
   email: string,
   password: string
@@ -131,9 +207,20 @@ async function createAuthUserWithAdminAPI(
 
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
+    const details = (payload ?? {}) as {
+      error_code?: string;
+      msg?: string;
+      message?: string;
+    };
+    console.error("Error al crear el usuario de autenticacion (USR-CRE-01)", {
+      status: response.status,
+      code: details.error_code,
+      message: details.msg ?? details.message,
+    });
+
     return {
       authUserId: null,
-      error: "No se pudo crear el usuario de autenticacion. (USR-CRE-01)",
+      error: getAuthCreateErrorMessage(details.error_code ?? ""),
     };
   }
 
@@ -192,15 +279,6 @@ export async function createUserAction(
     return { error: "No tienes permisos para crear usuarios." };
   }
 
-  const { authUserId, error: authError } = await createAuthUserWithAdminAPI(
-    email,
-    password
-  );
-
-  if (authError || !authUserId) {
-    return { error: authError ?? "No se pudo crear el usuario." };
-  }
-
   const { supabase } = actor;
   const companyId = role === "visitante" ? companyIdInput : null;
   if (companyId) {
@@ -208,6 +286,15 @@ export async function createUserAction(
     if (!exists) {
       return { error: "La empresa seleccionada no existe o no esta disponible." };
     }
+  }
+
+  const { authUserId, error: authError } = await createAuthUserWithAdminAPI(
+    email,
+    password
+  );
+
+  if (authError || !authUserId) {
+    return { error: authError ?? "No se pudo crear el usuario." };
   }
 
   const { error } = await supabase.from("user_profile").insert({
@@ -220,6 +307,13 @@ export async function createUserAction(
   });
 
   if (error) {
+    console.error("Error al crear el perfil del usuario (USR-CRE-03)", {
+      code: error.code,
+      message: error.message,
+    });
+    // Sin esto queda una cuenta huerfana y el reintento falla con USR-CRE-01.
+    await deleteAuthUser(authUserId);
+
     return {
       error:
         "No se pudo crear el perfil del usuario. Verifica correo y que el usuario no exista. (USR-CRE-03)",
@@ -258,7 +352,7 @@ export async function updateUserAction(
 
   const { data: targetUser, error: targetUserError } = await supabase
     .from("user_profile")
-    .select("auth_user_id, role")
+    .select("auth_user_id, role, email")
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -268,6 +362,11 @@ export async function updateUserAction(
 
   if (targetUser.auth_user_id && targetUser.auth_user_id === authUser.id) {
     return { error: "Este es tu usuario. Gestiona tus datos desde Mi perfil." };
+  }
+
+  const emailChanged = email !== String(targetUser.email ?? "").toLowerCase();
+  if (actor.profile.role !== "admin" && emailChanged) {
+    return { error: "Solo un administrador puede cambiar el correo de un usuario." };
   }
 
   const requestedRole = parseRole(formData.get("role"));
@@ -308,12 +407,24 @@ export async function updateUserAction(
     updatePayload.is_active = isActive;
   }
 
+  let previousAuthEmail: string | null = null;
+  if (actor.profile.role === "admin" && targetUser.auth_user_id) {
+    const sync = await syncAuthUserEmail(targetUser.auth_user_id, email);
+    if (sync.error) return { error: sync.error };
+    previousAuthEmail = sync.previousEmail;
+  }
+
   const { error } = await supabase
     .from("user_profile")
     .update(updatePayload)
     .eq("user_id", userId);
 
   if (error) {
+    // Revertir para que la cuenta y el perfil no queden con correos distintos.
+    if (previousAuthEmail && targetUser.auth_user_id) {
+      await syncAuthUserEmail(targetUser.auth_user_id, previousAuthEmail.toLowerCase());
+    }
+
     return { error: "No se pudo actualizar el usuario. Verifica los datos ingresados. (USR-UPD-01)" };
   }
 
@@ -422,9 +533,7 @@ export async function deleteUserAction(
   }
 
   if (targetUser.auth_user_id) {
-    const { url } = getSupabaseEnv();
-    const adminClient = createClient(url, getSupabaseServiceRoleKey());
-    await adminClient.auth.admin.deleteUser(targetUser.auth_user_id);
+    await deleteAuthUser(targetUser.auth_user_id);
   }
 
   revalidatePath("/usuarios");
